@@ -248,11 +248,11 @@ def generate_loans(
     # Update initial_products if flags were revoked due to FOIR limits
     if revoked_personal_loans or revoked_home_loans:
         initial_products = initial_products.with_columns(
-            pl.when(pl.col("customer_id").is_in(list(revoked_personal_loans)))
+            pl.when(pl.col("customer_id").is_in(sorted(revoked_personal_loans)))
             .then(pl.lit(False))
             .otherwise(pl.col("personal_loan_flag"))
             .alias("personal_loan_flag"),
-            pl.when(pl.col("customer_id").is_in(list(revoked_home_loans)))
+            pl.when(pl.col("customer_id").is_in(sorted(revoked_home_loans)))
             .then(pl.lit(False))
             .otherwise(pl.col("home_loan_flag"))
             .alias("home_loan_flag"),

@@ -73,9 +73,9 @@ def generate_feedback_for_month(
 
     # Union the two groups for processing (already deduplicated because they are disjoint)
     survey_targets = []
-    for cid in complaint_survey_custs:
+    for cid in sorted(complaint_survey_custs):
         survey_targets.append((cid, "Complaint Resolution"))
-    for cid in random_survey_custs:
+    for cid in sorted(random_survey_custs):
         survey_targets.append((cid, rng.choice(["General", "Digital Experience"])))
 
     # Convert customer list to dictionary for fast persona lookup

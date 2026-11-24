@@ -81,7 +81,7 @@ def generate_spine(
         p_cust_ids = customer_ids[indices]
 
         # Evaluate probabilities of all unconditional events for this persona
-        for event in UNCONDITIONAL_EVENTS:
+        for event in sorted(UNCONDITIONAL_EVENTS,key=lambda e: e.value):
             prob = EVENT_PROBABILITIES[p][event]
             if prob <= 0.0:
                 continue
@@ -101,7 +101,7 @@ def generate_spine(
 
     # 6. Apply mutual exclusion rules on scheduled events and collect rows
     event_rows = []
-    for (cid, m_date), events in triggered_events_dict.items():
+    for (cid, m_date), events in sorted(triggered_events_dict.items(), key=lambda x: (x[0][0], x[0][1])):
         # Mutual Exclusion Rule 1: Salary Category
         # Discard SALARY_DELAY if SALARY_JOB_CHANGE occurs in the same month
         if (
@@ -118,7 +118,7 @@ def generate_spine(
         ):
             events.remove(HiddenEvent.LARGE_LIFE_EXPENSE)
 
-        for event in events:
+        for event in sorted(events, key=lambda e: e.value):
             event_rows.append(
                 {
                     "customer_id": cid,
