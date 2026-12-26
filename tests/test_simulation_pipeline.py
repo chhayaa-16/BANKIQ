@@ -441,3 +441,44 @@ def test_parallel_simulation_equivalence():
             assert diff_pct <= 0.25, (
                 f"Row count deviation too high for table {table}: seq={seq_len}, par={par_len} ({diff_pct:.1%})"
             )
+
+
+
+def test_cross_worker_count_determinism():
+    """Verify exact output equality across jobs=1, jobs=2, and jobs=4."""
+
+    results_by_jobs = {}
+
+    for jobs in (1, 2, 4):
+        config = SimulationConfig(
+            n_customers=100,
+            sim_months=6,
+            seed=2026,
+        )
+        results_by_jobs[jobs] = run_simulation(
+            config,
+            streaming=False,
+            jobs=jobs,
+        )
+
+    baseline = results_by_jobs[1]
+
+    for jobs in (2, 4):
+        candidate = results_by_jobs[jobs]
+
+        assert baseline.keys() == candidate.keys(), (
+            f"Table keys mismatch between jobs=1 and jobs={jobs}"
+        )
+
+        for table_name in baseline:
+            df_baseline = baseline[table_name]
+            df_candidate = candidate[table_name]
+
+            assert df_baseline.schema == df_candidate.schema, (
+                f"Schema mismatch in {table_name} for jobs={jobs}"
+            )
+
+            assert df_baseline.equals(df_candidate), (
+                f"Data mismatch in {table_name} between "
+                f"jobs=1 and jobs={jobs}"
+            )
