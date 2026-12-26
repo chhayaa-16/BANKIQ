@@ -2,9 +2,13 @@
 
 import os
 import shutil
+import hashlib
 from datetime import date
 import polars as pl
 import pytest
+
+
+
 
 from config.simulation import SimulationConfig
 from config.personas import Persona
@@ -13,12 +17,18 @@ from pipeline.writer import write_to_parquet
 from pipeline.loader import load_to_postgres
 
 
+def dataframe_sha256(df: pl.DataFrame) -> str:
+    """Return a deterministic SHA256 fingerprint for a Polars DataFrame."""
+    payload = df.serialize()
+    return hashlib.sha256(payload).hexdigest()
+
 @pytest.fixture(scope="module")
 def sim_results():
     """Runs a 1,000 customer simulation for 12 months as the test fixture."""
     config = SimulationConfig(n_customers=1000, sim_months=12, seed=123)
     results = run_simulation(config, streaming=False)
     return config, results
+
 
 
 def test_simulation_outputs_exist(sim_results):
@@ -481,4 +491,12 @@ def test_cross_worker_count_determinism():
             assert df_baseline.equals(df_candidate), (
                 f"Data mismatch in {table_name} between "
                 f"jobs=1 and jobs={jobs}"
+            )
+            hash_baseline = dataframe_sha256(df_baseline)
+            hash_candidate = dataframe_sha256(df_candidate)
+
+            assert hash_baseline == hash_candidate, (
+                f"SHA256 mismatch in {table_name} between "
+                f"jobs=1 and jobs={jobs}: "
+                f"{hash_baseline} != {hash_candidate}"
             )
