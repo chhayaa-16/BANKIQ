@@ -79,6 +79,7 @@ def run_simulation(
     complaint_id_start: int = COMPLAINT_ID_START,
     feedback_id_start: int = FEEDBACK_ID_START,
     jobs: int = 1,
+    _is_chunk_worker: bool = False,
 ) -> Dict[str, pl.DataFrame]:
     """Runs the full simulation pipeline with O(1) indexed lookups for speed.
 
@@ -93,12 +94,18 @@ def run_simulation(
         txn_id_start: The starting transaction ID offset.
         complaint_id_start: The starting complaint ID offset.
         feedback_id_start: The starting feedback ID offset.
-        jobs: Number of parallel jobs to run.
+        jobs: Number of parallel worker processes to run.
+        _is_chunk_worker: Internal flag used to prevent recursive parallel dispatch.
 
     Returns:
         Dict[str, pl.DataFrame]: Dictionary containing the resulting tables.
     """
-    if jobs > 1:
+    if jobs < 1:
+        raise ValueError("jobs must be at least 1")
+    if config.n_customers < 1:
+        raise ValueError("n_customers must be at least 1")
+
+    if not _is_chunk_worker:
         return run_parallel_simulation(
             config=config,
             streaming=streaming,
@@ -1584,8 +1591,13 @@ def run_parallel_simulation(
         )
         output_dir = temp_dir_obj.name
 
-    customer_counts = distribute_customers(config.n_customers, jobs)
-    actual_jobs = len(customer_counts)
+    # Keep logical chunks fixed so changing worker concurrency does not change
+    # customer grouping, per-chunk seeds, or generated data.
+    customer_counts = distribute_customers(config.n_customers, 4)
+    actual_chunks = len(customer_counts)
+
+    # jobs controls only how many chunks execute concurrently.
+    max_workers = min(jobs, actual_chunks)
 
     # 2. Pre-allocate ID ranges with safe headroom per customer to ensure workers write to disjoint key ranges.
     # Headroom math allows 10 accounts/cards/loans, 10,000 transactions, and 100 complaints/feedbacks per customer.
@@ -1599,7 +1611,7 @@ def run_parallel_simulation(
 
     tasks = []
     start_idx = 0
-    for i in range(actual_jobs):
+    for i in range(actual_chunks):
         chunk_n = customer_counts[i]
         chunk_config = SimulationConfig(
             n_customers=chunk_n,
@@ -1622,7 +1634,8 @@ def run_parallel_simulation(
             "complaint_id_start": complaint_id_start
             + start_idx * complaint_chunk_limit,
             "feedback_id_start": feedback_id_start + start_idx * feedback_chunk_limit,
-            "jobs": 1,  # Sub-simulations must run sequentially
+            "jobs": 1,  # Each logical chunk runs sequentially internally.
+            "_is_chunk_worker": True,  # Prevent the child from dispatching more chunks.
         }
         tasks.append(chunk_args)
         start_idx += chunk_n
@@ -1633,7 +1646,7 @@ def run_parallel_simulation(
     ctx = multiprocessing.get_context("spawn")
     results_list = []
     with concurrent.futures.ProcessPoolExecutor(
-        max_workers=actual_jobs, mp_context=ctx
+        max_workers=max_workers, mp_context=ctx
     ) as executor:
         futures = [executor.submit(_run_sub_simulation, task) for task in tasks]
         for fut in concurrent.futures.as_completed(futures):
@@ -1672,7 +1685,7 @@ def run_parallel_simulation(
     for table_name, partition_col in partition_cols.items():
         # Discover all unique partition directories (e.g., snapshot_month=YYYY-MM-DD) across all workers
         unique_partition_dirs = set()
-        for j in range(actual_jobs):
+        for j in range(actual_chunks):
             chunk_table_dir = os.path.join(
                 output_dir, "temp_chunks", f"chunk_{j}", table_name
             )
@@ -1684,7 +1697,7 @@ def run_parallel_simulation(
         table_dfs = []
         for part_dir in sorted(unique_partition_dirs):
             chunk_dfs = []
-            for j in range(actual_jobs):
+            for j in range(actual_chunks):
                 part_file_path = os.path.join(
                     output_dir,
                     "temp_chunks",
