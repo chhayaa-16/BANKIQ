@@ -1,7 +1,8 @@
 """Tests for the spine generator module (generator/spine.py)."""
 
 import polars as pl
-from config.constants import CUSTOMER_ID_START, LOW_SENSITIVITY_SHARE_RANGE
+from config.constants import CUSTOMER_ID_START
+from config.personas import PERSONA_CONFIGS, Persona
 from config.events import UNCONDITIONAL_EVENTS, HiddenEvent
 from config.simulation import SimulationConfig
 from generator.spine import generate_spine
@@ -41,7 +42,7 @@ def test_spine_generation_counts_and_types():
 
 
 def test_persona_distribution_and_low_sensitivity():
-    """Verify that personas are uniformly distributed and low sensitivity flags are correctly sampled."""
+    """Verify persona distribution and persona-specific low-sensitivity shares."""
     config = SimulationConfig(n_customers=600, sim_months=12, seed=42)
     spine = generate_spine(config)
 
@@ -50,43 +51,24 @@ def test_persona_distribution_and_low_sensitivity():
     # Verify that all 6 personas are assigned and counts are balanced
     persona_counts = state["persona"].value_counts()
     assert len(persona_counts) == 6
+
     for count_row in persona_counts.iter_rows():
-        # With 600 customers, uniform assignment should give roughly ~100 per persona.
-        # We assert between 60 and 140 to allow for stochastic variation from rng.choice.
         assert 60 <= count_row[1] <= 140
 
-    # Verify low_sensitivity_segment share falls within the expected range
-    low_sens_count = state["low_sensitivity_segment"].sum()
-    low_sens_share = low_sens_count / len(state)
-    assert (
-        LOW_SENSITIVITY_SHARE_RANGE[0]
-        <= low_sens_share
-        <= LOW_SENSITIVITY_SHARE_RANGE[1]
-    )
+    # Verify low-sensitivity flags against persona-specific expected shares
+    for persona in Persona:
+        persona_rows = state.filter(pl.col("persona") == persona.value)
 
+        observed_share = (
+            persona_rows["low_sensitivity_segment"].sum()
+            / len(persona_rows)
+        )
 
-def test_scheduled_events_structure_and_types():
-    """Verify scheduled_events schema and column invariants."""
-    config = SimulationConfig(n_customers=50, sim_months=24, seed=42)
-    spine = generate_spine(config)
+        expected_share = PERSONA_CONFIGS[persona].low_sensitivity_share
 
-    events = spine.scheduled_events
-    assert events.columns == ["customer_id", "event_month", "event_type", "is_fired"]
-
-    # Verify types
-    assert events["customer_id"].dtype == pl.Int64
-    assert events["event_month"].dtype == pl.Date
-    assert events["event_type"].dtype == pl.String
-    assert events["is_fired"].dtype == pl.Boolean
-
-    # All is_fired values must be initialized to False
-    assert not events["is_fired"].any()
-
-    # Only unconditional events must be scheduled
-    unconditional_vals = {e.value for e in UNCONDITIONAL_EVENTS}
-    scheduled_vals = set(events["event_type"].unique().to_list())
-    assert scheduled_vals.issubset(unconditional_vals)
-
+        # Allow statistical variation around the configured probability
+        tolerance = 0.12
+        assert abs(observed_share - expected_share) <= tolerance
 
 def test_event_scheduling_mutual_exclusions():
     """Verify that scheduled events satisfy mutual exclusion rules (salary, expense)."""

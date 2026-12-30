@@ -12,10 +12,159 @@ import pytest
 
 from config.simulation import SimulationConfig
 from config.personas import Persona
-from pipeline.simulate import run_simulation
+from pipeline.simulate import (
+    run_simulation,
+    can_charge_to_credit_card,
+    filter_affordable_debit_transactions,
+)
 from pipeline.writer import write_to_parquet
 from pipeline.loader import load_to_postgres
 
+def test_credit_card_charge_within_available_limit():
+    assert can_charge_to_credit_card(
+        credit_limit=10000.0,
+        outstanding=3000.0,
+        transaction_amount=5000.0,
+    )
+
+
+def test_credit_card_charge_exceeding_available_limit():
+    assert not can_charge_to_credit_card(
+        credit_limit=10000.0,
+        outstanding=3000.0,
+        transaction_amount=7001.0,
+    )
+
+
+def test_credit_card_charge_at_exact_limit():
+    assert can_charge_to_credit_card(
+        credit_limit=10000.0,
+        outstanding=3000.0,
+        transaction_amount=7000.0,
+    )
+
+
+def test_credit_card_charge_when_limit_fully_used():
+    assert not can_charge_to_credit_card(
+        credit_limit=10000.0,
+        outstanding=10000.0,
+        transaction_amount=1.0,
+    )
+
+
+def test_credit_card_charge_when_already_over_limit():
+    assert not can_charge_to_credit_card(
+        credit_limit=10000.0,
+        outstanding=11000.0,
+        transaction_amount=1.0,
+    )
+
+def test_regular_debit_declined_when_balance_insufficient():
+    transactions = [
+        {
+            "direction": "Debit",
+            "txn_type": "Debit Card / UPI",
+            "amount": 600.0,
+        }
+    ]
+
+    accepted, final_balance = filter_affordable_debit_transactions(
+        transactions,
+        starting_balance=500.0,
+        overdraft_limit=0.0,
+    )
+
+    assert accepted == []
+    assert final_balance == 500.0
+
+
+
+
+def test_regular_debit_accepted_within_overdraft_limit():
+    transactions = [
+        {
+            "direction": "Debit",
+            "txn_type": "Debit Card / UPI",
+            "amount": 650.0,
+        }
+    ]
+
+    accepted, final_balance = filter_affordable_debit_transactions(
+        transactions,
+        starting_balance=500.0,
+        overdraft_limit=200.0,
+    )
+
+    assert len(accepted) == 1
+    assert final_balance == -150.0
+    assert accepted[0]["balance_after_txn"] == -150.0
+
+
+def test_regular_debit_accepted_at_exact_available_balance():
+    transactions = [
+        {
+            "direction": "Debit",
+            "txn_type": "Debit Card / UPI",
+            "amount": 500.0,
+        }
+    ]
+
+    accepted, final_balance = filter_affordable_debit_transactions(
+        transactions,
+        starting_balance=500.0,
+        overdraft_limit=0.0,
+    )
+
+    assert len(accepted) == 1
+    assert final_balance == 0.0
+
+
+def test_non_regular_debit_keeps_existing_processing_logic():
+    transactions = [
+        {
+            "direction": "Debit",
+            "txn_type": "Loan EMI",
+            "amount": 100.0,
+        }
+    ]
+
+    accepted, final_balance = filter_affordable_debit_transactions(
+        transactions,
+        starting_balance=0.0,
+        overdraft_limit=0.0,
+    )
+
+    assert len(accepted) == 1
+    assert final_balance == -100.0
+
+
+def test_credit_increases_balance_before_regular_debit():
+    transactions = [
+        {
+            "direction": "Credit",
+            "txn_type": "Salary",
+            "amount": 1000.0,
+        },
+        {
+            "direction": "Debit",
+            "txn_type": "Debit Card / UPI",
+            "amount": 800.0,
+        },
+    ]
+
+    accepted, final_balance = filter_affordable_debit_transactions(
+        transactions,
+        starting_balance=0.0,
+        overdraft_limit=0.0,
+    )
+
+    assert len(accepted) == 2
+    assert final_balance == 200.0
+    assert accepted[0]["balance_after_txn"] == 1000.0
+    assert accepted[1]["balance_after_txn"] == 200.0
+
+
+    
 
 def dataframe_sha256(df: pl.DataFrame) -> str:
     """Return a deterministic SHA256 fingerprint for a Polars DataFrame."""

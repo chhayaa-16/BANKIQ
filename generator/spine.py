@@ -10,9 +10,9 @@ from typing import Dict, List, Set
 import numpy as np
 import polars as pl
 
-from config.constants import CUSTOMER_ID_START, LOW_SENSITIVITY_SHARE_RANGE
+from config.constants import CUSTOMER_ID_START
 from config.events import EVENT_PROBABILITIES, HiddenEvent, UNCONDITIONAL_EVENTS
-from config.personas import Persona
+from config.personas import PERSONA_CONFIGS, Persona
 from config.simulation import SimulationConfig
 
 
@@ -50,12 +50,19 @@ def generate_spine(
     customer_personas_drawn = rng.choice(persona_values, size=config.n_customers)
     customer_personas = [str(p) for p in customer_personas_drawn]
 
-    # 3. Sample low-sensitivity segment share and assign flags
-    low_sens_share = rng.uniform(
-        LOW_SENSITIVITY_SHARE_RANGE[0], LOW_SENSITIVITY_SHARE_RANGE[1]
+    # 3. Assign low-sensitivity flags using persona-specific shares
+    low_sens_probabilities = np.array(
+        [
+            PERSONA_CONFIGS[Persona(persona)].low_sensitivity_share
+            for persona in customer_personas
+        ],
+        dtype=float,
     )
-    low_sens_flags = rng.random(size=config.n_customers) < low_sens_share
 
+    low_sens_flags = (
+        rng.random(size=config.n_customers) < low_sens_probabilities
+    )
+  
     # 4. Generate the dates list for the simulation duration
     months: List[date] = []
     curr = config.sim_start

@@ -66,6 +66,50 @@ def get_days_in_month(d: date) -> int:
         next_month = date(d.year, d.month + 1, 1)
     return (next_month - d).days
 
+def can_charge_to_credit_card(
+    credit_limit: float,
+    outstanding: float,
+    transaction_amount: float,
+) -> bool:
+    """Return whether a transaction fits within the card's available credit."""
+    if credit_limit <= 0 or outstanding < 0 or transaction_amount < 0:
+        return False
+
+    available_credit = credit_limit - outstanding
+    return transaction_amount <= available_credit
+
+
+def filter_affordable_debit_transactions(
+    transactions: List[dict],
+    starting_balance: float,
+    overdraft_limit: float,
+) -> tuple[List[dict], float]:
+    """Accept affordable regular debit transactions and decline the rest."""
+    running_balance = starting_balance
+    accepted_transactions = []
+
+    for transaction in transactions:
+        if transaction["direction"] == "Credit":
+            running_balance += transaction["amount"]
+
+        elif transaction["txn_type"] == "Debit Card / UPI":
+            available_balance = running_balance + overdraft_limit
+
+            if transaction["amount"] > available_balance:
+                continue
+
+            running_balance -= transaction["amount"]
+
+        else:
+            running_balance -= transaction["amount"]
+        
+        transaction["balance_after_txn"] = round(running_balance, 2)
+        accepted_transactions.append(transaction)
+
+    
+
+    return accepted_transactions, running_balance
+
 
 def run_simulation(
     config: SimulationConfig,
@@ -94,17 +138,11 @@ def run_simulation(
         txn_id_start: The starting transaction ID offset.
         complaint_id_start: The starting complaint ID offset.
         feedback_id_start: The starting feedback ID offset.
-        jobs: Number of parallel worker processes to run.
-        _is_chunk_worker: Internal flag used to prevent recursive parallel dispatch.
+        jobs: Number of parallel jobs to run.
 
     Returns:
         Dict[str, pl.DataFrame]: Dictionary containing the resulting tables.
     """
-    if jobs < 1:
-        raise ValueError("jobs must be at least 1")
-    if config.n_customers < 1:
-        raise ValueError("n_customers must be at least 1")
-
     if not _is_chunk_worker:
         return run_parallel_simulation(
             config=config,
@@ -535,6 +573,26 @@ def run_simulation(
         monthly_txns = []
         month_aggregates = {}
 
+        # Track credit-card activity for this month separately from the
+        # carried-forward outstanding balance.
+        # This is initialized after event processing so dynamically issued
+        # credit cards are included in the current month's trackers.
+        monthly_card_spends = {
+            card["card_id"]: 0.0
+            for card in cards
+            if card["card_type"] == "Credit"
+        }
+        monthly_card_payments = {
+            card["card_id"]: 0.0
+            for card in cards
+            if card["card_type"] == "Credit"
+        }
+        monthly_card_min_due = {
+            card["card_id"]: 0.0
+            for card in cards
+            if card["card_type"] == "Credit"
+        }
+
         resolved_complaints_this_month = set()
 
         # Pre-identify primary account and salary/non-salary accounts for all active customers
@@ -664,11 +722,22 @@ def run_simulation(
             ]
             for t in pregen_debits_by_cust.get(cid, []):
                 t["account_id"] = acc_id
+
                 if cc and rng.random() < 0.40:
-                    card_id = cc[0]["card_id"]
-                    running_card_spends[card_id] += t["amount"]
+                    card = cc[0]
+                    card_id = card["card_id"]
+
+                    if can_charge_to_credit_card(
+                        credit_limit=card["credit_limit"],
+                        outstanding=running_card_spends[card_id],
+                        transaction_amount=t["amount"],
+                    ):
+                        running_card_spends[card_id] += t["amount"]
+                        monthly_card_spends[card_id] += t["amount"]
+                    else:
+                        cust_txns.append(t)
                 else:
-                    cust_txns.append(t)
+                     cust_txns.append(t)
 
             # 3.3 Loan EMI Payment (Day 10)
             cust_loans = loans_by_customer.get(cid, [])
@@ -750,6 +819,9 @@ def run_simulation(
                 card_id = cc["card_id"]
                 spend = running_card_spends[card_id]
                 if spend > 0:
+                    min_due = spend * 0.05
+                    monthly_card_min_due[card_id] = round(min_due, 2)
+
                     current_temp_bal = start_bal + sum(
                         t["amount"] if t["direction"] == "Credit" else -t["amount"]
                         for t in cust_txns
@@ -787,9 +859,9 @@ def run_simulation(
                             }
                         )
                         next_txn_id += 1
+                        monthly_card_payments[card_id] += round(spend, 2)
                         running_card_spends[card_id] = 0.0
                     else:
-                        min_due = spend * 0.05
                         if current_temp_bal + overdraft >= min_due:
                             cust_txns.append(
                                 {
@@ -825,6 +897,7 @@ def run_simulation(
                                 }
                             )
                             next_txn_id += 1
+                            monthly_card_payments[card_id] += round(min_due, 2)
                             running_card_spends[card_id] = (spend - min_due) * 1.02
                         else:
                             running_card_spends[card_id] = spend * 1.03
@@ -852,16 +925,16 @@ def run_simulation(
 
             cust_txns.sort(key=lambda t: t["txn_timestamp"])
 
-            running_bal = start_bal
+            cust_txns, running_bal = filter_affordable_debit_transactions(
+                transactions=cust_txns,
+                starting_balance=start_bal,
+                overdraft_limit=primary_acc["overdraft_limit"],
+            )
+
             txn_balances = []
 
             for t in cust_txns:
-                if t["direction"] == "Credit":
-                    running_bal += t["amount"]
-                else:
-                    running_bal -= t["amount"]
-                t["balance_after_txn"] = round(running_bal, 2)
-                txn_balances.append(running_bal)
+                txn_balances.append(float(t["balance_after_txn"]))
 
                 txn_cnt += 1
                 if t["direction"] == "Credit":
@@ -870,9 +943,12 @@ def run_simulation(
                 else:
                     debit_cnt += 1
                     total_deb += t["amount"]
+
                 unique_merch.add(t["merchant_name"])
+
                 if t["channel"] == "ATM":
                     cash_with += 1
+
                 if t["channel"] == "POS":
                     card_pres += 1
                 elif t["channel"] in ["UPI", "Internet Banking", "Mobile App"]:
@@ -928,28 +1004,30 @@ def run_simulation(
             cust_cc = cards_by_customer.get(cid, [])
             for cc in cust_cc:
                 if cc["card_type"] == "Credit":
-                    spend = running_card_spends[cc["card_id"]]
+                    card_id = cc["card_id"]
+                    monthly_spend = monthly_card_spends[card_id]
+                    outstanding = running_card_spends[card_id]
                     limit = cc["credit_limit"]
-                    util = spend / limit if limit > 0 else 0.0
+                    util = outstanding / limit if limit > 0 else 0.0
                     card_snapshots.append(
                         {
-                            "card_id": cc["card_id"],
+                            "card_id": card_id,
                             "snapshot_month": snapshot_month,
-                            "monthly_spend_amount": float(round(spend, 2)),
+                            "monthly_spend_amount": float(round(monthly_spend, 2)),
                             "monthly_txn_count": int(rng.poisson(4.0))
-                            if spend > 0
+                            if outstanding > 0
                             else 0,
                             "cash_advance_amount": 0.0,
                             "utilization_rate": float(round(util, 4)),
-                            "min_due_amount": float(round(spend * 0.05, 2)),
-                            "payment_made_amount": float(round(spend, 2))
-                            if spend > 0
-                            else 0.0,
+                            "min_due_amount": float(monthly_card_min_due[card_id]),
+                            "payment_made_amount": float(
+                                round(monthly_card_payments[card_id], 2)
+                            ),
                             "rewards_points_balance": int(rng.integers(100, 1000))
-                            if spend > 0
+                            if outstanding > 0
                             else 0,
                             "card_status": cc["card_status"],
-                            "delinquency_flag": bool(spend > limit),
+                            "delinquency_flag": bool(outstanding > limit),
                         }
                     )
                 else:
@@ -1591,14 +1669,16 @@ def run_parallel_simulation(
         )
         output_dir = temp_dir_obj.name
 
-    # Keep logical chunks fixed so changing worker concurrency does not change
-    # customer grouping, per-chunk seeds, or generated data.
-    customer_counts = distribute_customers(config.n_customers, 4)
-    actual_chunks = len(customer_counts)
+    # Fixed logical chunks: independent of worker count
+    logical_chunk_size = 50
 
-    # jobs controls only how many chunks execute concurrently.
-    max_workers = min(jobs, actual_chunks)
+    customer_counts = [
+        min(logical_chunk_size, config.n_customers - start)
+        for start in range(0, config.n_customers, logical_chunk_size)
+    ]
 
+    # Worker count controls concurrency, not chunk boundaries
+    actual_jobs = min(max(1, jobs), len(customer_counts))
     # 2. Pre-allocate ID ranges with safe headroom per customer to ensure workers write to disjoint key ranges.
     # Headroom math allows 10 accounts/cards/loans, 10,000 transactions, and 100 complaints/feedbacks per customer.
     # Gaps in ID keys between worker chunks are normal and acceptable in synthetic data.
@@ -1611,7 +1691,7 @@ def run_parallel_simulation(
 
     tasks = []
     start_idx = 0
-    for i in range(actual_chunks):
+    for i in range(len(customer_counts)):
         chunk_n = customer_counts[i]
         chunk_config = SimulationConfig(
             n_customers=chunk_n,
@@ -1634,8 +1714,8 @@ def run_parallel_simulation(
             "complaint_id_start": complaint_id_start
             + start_idx * complaint_chunk_limit,
             "feedback_id_start": feedback_id_start + start_idx * feedback_chunk_limit,
-            "jobs": 1,  # Each logical chunk runs sequentially internally.
-            "_is_chunk_worker": True,  # Prevent the child from dispatching more chunks.
+            "jobs": 1,  # Sub-simulations must run sequentially
+            "_is_chunk_worker":True,
         }
         tasks.append(chunk_args)
         start_idx += chunk_n
@@ -1646,7 +1726,7 @@ def run_parallel_simulation(
     ctx = multiprocessing.get_context("spawn")
     results_list = []
     with concurrent.futures.ProcessPoolExecutor(
-        max_workers=max_workers, mp_context=ctx
+        max_workers=actual_jobs, mp_context=ctx
     ) as executor:
         futures = [executor.submit(_run_sub_simulation, task) for task in tasks]
         for fut in concurrent.futures.as_completed(futures):
@@ -1685,7 +1765,7 @@ def run_parallel_simulation(
     for table_name, partition_col in partition_cols.items():
         # Discover all unique partition directories (e.g., snapshot_month=YYYY-MM-DD) across all workers
         unique_partition_dirs = set()
-        for j in range(actual_chunks):
+        for j in range(len(customer_counts)):
             chunk_table_dir = os.path.join(
                 output_dir, "temp_chunks", f"chunk_{j}", table_name
             )
@@ -1697,7 +1777,7 @@ def run_parallel_simulation(
         table_dfs = []
         for part_dir in sorted(unique_partition_dirs):
             chunk_dfs = []
-            for j in range(actual_chunks):
+            for j in range(len(customer_counts)):
                 part_file_path = os.path.join(
                     output_dir,
                     "temp_chunks",
